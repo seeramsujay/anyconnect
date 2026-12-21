@@ -53,6 +53,22 @@ class CodeTests(unittest.TestCase):
         self.assertEqual(protocol.normalize_code("il"), "11")
 
 
+class CodeFileTests(unittest.TestCase):
+    def test_create_then_reuse(self):
+        import stat
+        import tempfile
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "sub", "code")
+        c1 = host.load_or_create_code(path)
+        self.assertTrue(protocol.is_valid_code(c1))
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(host.load_or_create_code(path), c1)
+        with open(path, "w") as f:
+            f.write("bad")
+        with self.assertRaises(ValueError):
+            host.load_or_create_code(path)
+
+
 class HandshakeTests(Base):
     def test_success(self):
         code, port = self.run_host()

@@ -11,21 +11,48 @@ It uses only the Python standard library. It also ships as two
 Cython-compiled binaries, `anyconnect-host` and `anyconnect-client`, that
 need no Python on the target machine.
 
-## Quick start
+## Install
 
-Download both binaries from the
-[latest release](https://github.com/seeramsujay/anyconnect/releases/latest)
-(Linux x86-64), then:
+One line installs both binaries to `~/.local/bin`, with no root and the checksums verified:
 
 ```bash
-chmod +x anyconnect-host anyconnect-client
-# on the machine that can reach your devices
-./anyconnect-host --bind --devices devices.json    # prints e.g. 7K3QX9MD
-# on any other machine
-./anyconnect-client HOST                           # Enter code: 7k3q x9md
+curl -fsSL https://raw.githubusercontent.com/seeramsujay/anyconnect/master/install.sh | sh
 ```
 
-From source, the same commands are `python3 host.py --bind ...` and
+On the machine that shares your devices, add `--autostart` to run the host
+at every boot:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/seeramsujay/anyconnect/master/install.sh | sh -s -- --autostart
+```
+
+With `--autostart`, the installer:
+
+- creates `~/.config/anyconnect/devices.json`, which lists this machine
+  (edit it to add your other devices)
+- creates a **persistent code** in `~/.config/anyconnect/code`, so the code
+  stays the same across reboots and you can connect when you're away
+- installs a systemd user service with lingering on, so it starts at boot
+  before anyone logs in and restarts if it crashes. Without systemd, it
+  falls back to desktop-login autostart.
+- prints the code, the connect command and where the logs are
+
+Other options: `--tunnel` / `--token TOKEN` (pinggy, to reach the host from
+outside your LAN), `--port N`, `--host-only`, `--client-only`,
+`--version vX.Y.Z` and `--uninstall`. Re-running the installer updates the
+binaries and restarts the service.
+
+## Quick start
+
+```bash
+# on the machine that can reach your devices
+anyconnect-host --bind --devices devices.json    # prints e.g. 7K3QX9MD
+# on any other machine
+anyconnect-client HOST                           # Enter code: 7k3q x9md
+```
+
+Prebuilt binaries are for Linux x86-64 with glibc 2.39 or newer. From
+source, the same commands are `python3 host.py --bind ...` and
 `python3 client.py HOST [PORT]`, or `python3 -m anyconnect host|client ...`.
 
 ## Devices
@@ -49,7 +76,8 @@ host uses `DEFAULT_DEVICES` in `anyconnect/host.py`.
 
 **Host:** `--host ADDR` (default `0.0.0.0`; `::` for IPv4+IPv6), `--port`
 (default 9000, or `$ANYCONNECT_PORT`), `--tunnel pinggy`,
-`--pinggy-token`, `--max-clients` (default 32), `--max-failures` (default
+`--pinggy-token`, `--code-file FILE` (keep the code across restarts;
+created with mode 600; delete it to rotate), `--max-clients` (default 32), `--max-failures` (default
 100; after that many wrong codes the host refuses everyone until it is
 restarted with a new code), `-v` to log every connection.
 
@@ -78,7 +106,9 @@ The code **never crosses the network**. Both sides derive a key with
 - Wrong codes cost a 1-second delay, concurrent handshakes are capped, and
   the host locks itself after `--max-failures`.
 
-A new code is generated every time the host starts. SSH itself still does
+A new code is generated every time the host starts, unless you use
+`--code-file` (which `--autostart` does). A persistent code stays valid
+longer, so rotate it if you think it has leaked. SSH itself still does
 the real authentication (your keys or passwords and host-key checking).
 anyconnect only decides who gets to see the device list.
 

@@ -20,7 +20,8 @@ from typing import Any, Dict, List, Optional
 from . import __version__
 from .protocol import (
     NONCE_LEN, PROTO, SALT_LEN, Channel, ProtocolError, Session, b64d, b64e,
-    derive_key, gen_code, tune_socket, validate_devices,
+    derive_key, gen_code, is_valid_code, normalize_code, tune_socket,
+    validate_devices,
 )
 
 log = logging.getLogger("anyconnect.host")
@@ -39,6 +40,30 @@ def load_devices(path: str) -> List[Dict[str, Any]]:
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
     return validate_devices(data)
+
+
+def load_or_create_code(path: str) -> str:
+    """Return the code stored in path, creating it (mode 600) if needed."""
+    path = os.path.expanduser(path)
+    try:
+        with open(path, "r", encoding="ascii") as f:
+            code = normalize_code(f.read())
+        if not is_valid_code(code):
+            raise ValueError("does not contain a valid 8-character code; delete it to regenerate")
+        if os.name == "posix" and os.stat(path).st_mode & 0o077:
+            os.chmod(path, 0o600)
+        return code
+    except FileNotFoundError:
+        pass
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    code = gen_code()
+    tmp = "{}.tmp{}".format(path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(code + "\n")
+    os.replace(tmp, path)
+    return code
 
 
 class HostState:
@@ -195,6 +220,9 @@ def build_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
                     help="also publish the port via a pinggy TCP tunnel")
     ap.add_argument("--pinggy-token", default=os.environ.get("PINGGY_TOKEN", ""),
                     help="pinggy token (or $PINGGY_TOKEN); free tunnels expire after 60 min")
+    ap.add_argument("--code-file", metavar="FILE",
+                    help="keep the code in FILE across restarts (created with mode 600 if "
+                         "missing; delete it to rotate the code)")
     ap.add_argument("--max-clients", type=int, default=32, help="concurrent handshakes (default 32)")
     ap.add_argument("--max-failures", type=int, default=100,
                     help="lock the host after this many wrong codes (0 = never; default 100)")
@@ -224,7 +252,11 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> int:
         print("anyconnect: cannot load devices: {}".format(e), file=sys.stderr)
         return 2
 
-    code = gen_code()
+    try:
+        code = load_or_create_code(args.code_file) if args.code_file else gen_code()
+    except (OSError, ValueError) as e:
+        print("anyconnect: code file {}: {}".format(args.code_file, e), file=sys.stderr)
+        return 2
     state = HostState(code, devices, args.max_clients, args.max_failures)
     try:
         server = HostServer(args.host, args.port, state)
@@ -240,7 +272,14 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> int:
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, _stop)
 
-    tunnel = start_pinggy_tunnel(args.port, args.pinggy_token) if args.tunnel == "pinggy" else None
+    tunnel = None
+    if args.tunnel == "pinggy":
+        tunnel = start_pinggy_tunnel(args.port, args.pinggy_token)
+        if tunnel is None:
+            # The tunnel was explicitly requested; exit so a supervisor
+            # (systemd) can retry instead of running unreachable.
+            server.server_close()
+            return 1
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
