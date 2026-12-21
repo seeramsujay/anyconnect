@@ -15,9 +15,9 @@ import socketserver
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from . import __version__
+from . import __version__, notify
 from .protocol import (
     NONCE_LEN, PROTO, SALT_LEN, Channel, ProtocolError, Session, b64d, b64e,
     derive_key, gen_code, is_valid_code, normalize_code, tune_socket,
@@ -79,6 +79,7 @@ class HostState:
         self.failures = 0
         self.lock = threading.Lock()
         self.locked_out = threading.Event()
+        self.notifier: Optional[notify.Notifier] = None
 
     def record_failure(self) -> int:
         with self.lock:
@@ -127,6 +128,8 @@ class Handler(socketserver.BaseRequestHandler):
             if not hmac.compare_digest(proof, sess.client_proof()):
                 n = st.record_failure()
                 log.warning("%s wrong code (%d failed attempt(s) total)", peer, n)
+                if st.notifier:
+                    st.notifier.wrong_code(peer, n)
                 time.sleep(FAIL_DELAY)  # slows down online guessing
                 ch.send({"type": "denied", "error": "invalid code"})
                 if st.locked_out.is_set():
@@ -138,6 +141,8 @@ class Handler(socketserver.BaseRequestHandler):
             ch.send({"type": "welcome", "proof": b64e(sess.server_proof()),
                      "box": b64e(ct), "tag": b64e(tag)})
             log.info("%s authenticated; device list sent", peer)
+            if st.notifier:
+                st.notifier.connected(peer)
         finally:
             ch.close()
 
@@ -169,14 +174,14 @@ class HostServer(socketserver.ThreadingTCPServer):
 # Tunnel
 # --------------------------------------------------------------------------
 
-def start_pinggy_tunnel(port: int, token: str = "", wait: float = 20.0) -> Optional[Any]:
+def start_pinggy_tunnel(port: int, token: str = "", wait: float = 20.0) -> Tuple[Optional[Any], Optional[str]]:
     """Start a pinggy TCP tunnel to the local port and print its URL as a
     ``PUBLIC <url>`` line. Returns the tunnel object (keep a reference)."""
     try:
         import pinggy  # optional dependency
     except ImportError:
         log.error("pinggy is not installed (pip install pinggy); continuing without a tunnel")
-        return None
+        return None, None
     try:
         if hasattr(pinggy, "disable_log"):
             pinggy.disable_log()
@@ -184,7 +189,7 @@ def start_pinggy_tunnel(port: int, token: str = "", wait: float = 20.0) -> Optio
                                      token=token, autoreconnect=True)
     except Exception as e:  # SDK raises various types
         log.error("pinggy tunnel failed: %s", e)
-        return None
+        return None, None
 
     deadline = time.monotonic() + wait
     urls: List[str] = []
@@ -201,7 +206,7 @@ def start_pinggy_tunnel(port: int, token: str = "", wait: float = 20.0) -> Optio
         print("PUBLIC {}".format(tcp[0]), flush=True)
     else:
         log.error("pinggy tunnel did not report a URL within %.0fs", wait)
-    return tunnel
+    return tunnel, (tcp[0] if tcp else None)
 
 
 # --------------------------------------------------------------------------
@@ -223,6 +228,12 @@ def build_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
     ap.add_argument("--code-file", metavar="FILE",
                     help="keep the code in FILE across restarts (created with mode 600 if "
                          "missing; delete it to rotate the code)")
+    ap.add_argument("--ntfy", metavar="TOPIC", default=os.environ.get("ANYCONNECT_NTFY", ""),
+                    help="publish to this ntfy topic (or $ANYCONNECT_NTFY) on every start: the "
+                         "address to connect to, plus a notice for each client that connects or "
+                         "sends a wrong code. The code is never sent. Use a long random topic.")
+    ap.add_argument("--ntfy-server", default=os.environ.get("ANYCONNECT_NTFY_SERVER", notify.DEFAULT_SERVER),
+                    help="ntfy server (default {})".format(notify.DEFAULT_SERVER))
     ap.add_argument("--max-clients", type=int, default=32, help="concurrent handshakes (default 32)")
     ap.add_argument("--max-failures", type=int, default=100,
                     help="lock the host after this many wrong codes (0 = never; default 100)")
@@ -245,6 +256,13 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> int:
         ap.error("--port must be 1-65535")
     if args.max_clients < 1:
         ap.error("--max-clients must be >= 1")
+
+    ntfy_target = ("", "")
+    if args.ntfy:
+        try:
+            ntfy_target = notify.parse_topic(args.ntfy, args.ntfy_server)
+        except ValueError as e:
+            ap.error(str(e))
 
     try:
         devices = load_devices(args.devices) if args.devices else validate_devices(DEFAULT_DEVICES)
@@ -273,13 +291,23 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> int:
     signal.signal(signal.SIGTERM, _stop)
 
     tunnel = None
+    public: Optional[str] = None
     if args.tunnel == "pinggy":
-        tunnel = start_pinggy_tunnel(args.port, args.pinggy_token)
+        tunnel, public = start_pinggy_tunnel(args.port, args.pinggy_token)
         if tunnel is None:
             # The tunnel was explicitly requested; exit so a supervisor
             # (systemd) can retry instead of running unreachable.
             server.server_close()
             return 1
+    if args.ntfy:
+        nserver, topic = ntfy_target
+        state.notifier = notify.Notifier(nserver, topic)
+        ip = notify.lan_ip()
+        lan = "tcp://{}:{}".format(ip, args.port) if ip else None
+        target = public or lan or "tcp://<this-machine>:{}".format(args.port)
+        extra = "LAN: {}".format(lan) if public and lan else ""
+        state.notifier.announce(target, extra)
+        log.warning("announced %s on ntfy topic (code not sent)", target)
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:

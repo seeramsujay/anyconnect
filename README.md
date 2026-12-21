@@ -115,6 +115,25 @@ anyconnect only decides who gets to see the device list.
 The handshake uses only stdlib primitives (scrypt, HMAC-SHA256), so there
 are no dependencies to install. It has not been externally audited.
 
+## ntfy notifications and tmux
+
+`--ntfy TOPIC` makes the host publish to an [ntfy](https://ntfy.sh) topic:
+the address to connect to on every start (the new tunnel URL included), and a
+notice for each client that connects or sends a wrong code (wrong-code notices
+are limited to one a minute). **The code is never sent.** The installer's
+`--autostart` creates one random topic, keeps it in
+`~/.config/anyconnect/ntfy-topic`, and reuses it on every bind. Use `--no-ntfy`
+to turn it off. Anyone who knows the topic can read the address, so keep it
+private; they still can't connect without the code.
+
+Subscribe to the topic in the ntfy phone app for instant alerts. On the client,
+`anyconnect-client --ntfy TOPIC` looks up the latest address, so you don't copy
+changing tunnel URLs (ntfy.sh keeps messages for 12 hours).
+
+`anyconnect-client --tmux` (or `ANYCONNECT_TMUX=1`) attaches to a tmux session
+named `anyconnect` on the device, creating it if needed, so your work survives
+dropped connections. Without tmux on the device it falls back to a plain shell.
+
 ## Reach across firewalls
 
 The protocol is raw TCP, so the tunnel has to forward TCP. Pinggy does this;

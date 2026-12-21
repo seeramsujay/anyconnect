@@ -16,7 +16,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-from . import __version__
+from . import __version__, notify
 from .protocol import (
     DEFAULT_PORT, NONCE_LEN, PROTO, SALT_LEN, AuthError, Channel, ProtocolError,
     Session, b64d, b64e, derive_key, is_valid_code, normalize_code, tune_socket,
@@ -198,7 +198,14 @@ def select_device(devices: List[Dict[str, Any]]) -> Dict[str, Any]:
 # SSH
 # --------------------------------------------------------------------------
 
-def build_ssh_command(dev: Dict[str, Any], extra: Optional[List[str]] = None) -> List[str]:
+# Attach to (or create) a tmux session on the device so work survives a
+# dropped connection; fall back to a normal login shell without tmux.
+TMUX_REMOTE = ('command -v tmux >/dev/null 2>&1 && exec tmux new-session -A -s anyconnect '
+               '|| exec "${SHELL:-sh}" -l')
+
+
+def build_ssh_command(dev: Dict[str, Any], extra: Optional[List[str]] = None,
+                      tmux: bool = False) -> List[str]:
     cmd = ["ssh",
            "-o", "ConnectTimeout=15",
            "-o", "ServerAliveInterval=30",
@@ -214,7 +221,11 @@ def build_ssh_command(dev: Dict[str, Any], extra: Optional[List[str]] = None) ->
     dest = dev["host"]
     if dev.get("user"):
         dest = "{}@{}".format(dev["user"], dest)
+    if tmux:
+        cmd.append("-t")
     cmd += ["--", dest]  # "--": dest can never be parsed as an option
+    if tmux:
+        cmd.append(TMUX_REMOTE)
     return cmd
 
 
@@ -235,11 +246,20 @@ def run_ssh(cmd: List[str]) -> int:
 
 def build_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog=prog, description="anyconnect client: enter the host's code, pick a device, ssh in")
-    ap.add_argument("host", nargs="?", default="127.0.0.1",
-                    help="host to connect to: IP, hostname, host:port or tcp:// URL")
+    ap.add_argument("host", nargs="?", default=None,
+                    help="host to connect to: IP, hostname, host:port or tcp:// URL "
+                         "(default: the latest address from --ntfy, else 127.0.0.1)")
     ap.add_argument("port", nargs="?", type=int, default=None, help="port (default 9000, or from URL)")
     ap.add_argument("-d", "--device", metavar="NAME|N", help="connect to this device without the menu")
     ap.add_argument("-n", "--dry-run", action="store_true", help="print the ssh command instead of running it")
+    ap.add_argument("--tmux", action="store_true",
+                    default=os.environ.get("ANYCONNECT_TMUX", "") not in ("", "0"),
+                    help="run tmux on the device (attach or create session 'anyconnect') so the "
+                         "session survives disconnects; plain shell if tmux is missing "
+                         "($ANYCONNECT_TMUX=1 to make this the default)")
+    ap.add_argument("--ntfy", metavar="TOPIC", default=os.environ.get("ANYCONNECT_NTFY", ""),
+                    help="look up the host's latest address on this ntfy topic when HOST is omitted")
+    ap.add_argument("--ntfy-server", default=os.environ.get("ANYCONNECT_NTFY_SERVER", notify.DEFAULT_SERVER))
     ap.add_argument("--ssh-arg", action="append", default=[], metavar="ARG",
                     help="extra argument for ssh (repeatable), e.g. --ssh-arg=-A")
     ap.add_argument("--retries", type=int, default=5, help="connection attempts (default 5)")
@@ -259,7 +279,18 @@ def _pick(devices: List[Dict[str, Any]], want: str) -> Dict[str, Any]:
 def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> int:
     args = build_parser(prog).parse_args(argv)
     try:
-        host, port = parse_target(args.host, args.port)
+        target = args.host
+        if target is None and args.ntfy:
+            try:
+                nserver, topic = notify.parse_topic(args.ntfy, args.ntfy_server)
+            except ValueError as e:
+                raise Fatal(str(e)) from None
+            target = notify.latest_address(nserver, topic)
+            if not target:
+                raise Fatal("no address found on the ntfy topic yet (is the host running "
+                            "with --ntfy? ntfy.sh keeps messages 12 hours)")
+            print("Host address from ntfy: {}".format(target), flush=True)
+        host, port = parse_target(target or "127.0.0.1", args.port)
 
         env_code = os.environ.get("ANYCONNECT_CODE")
         attempts = 0
@@ -283,7 +314,7 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> int:
                     raise Fatal("too many wrong codes")
 
         dev = _pick(devices, args.device) if args.device else select_device(devices)
-        cmd = build_ssh_command(dev, args.ssh_arg)
+        cmd = build_ssh_command(dev, args.ssh_arg, tmux=args.tmux)
         if args.dry_run:
             print(" ".join(shlex.quote(c) for c in cmd))
             return 0

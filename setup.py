@@ -7,7 +7,7 @@ import os
 from setuptools import setup
 from setuptools.command.build_py import build_py
 
-COMPILED = ["protocol", "host", "client", "cli"]
+COMPILED = ["protocol", "host", "client", "cli", "notify"]
 PURE = os.environ.get("ANYCONNECT_PURE") == "1"
 
 

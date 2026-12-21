@@ -10,7 +10,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from anyconnect import client, host, protocol  # noqa: E402
+from anyconnect import client, host, notify, protocol  # noqa: E402
 from anyconnect.protocol import AuthError  # noqa: E402
 
 DEVICES = [
@@ -216,6 +216,68 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-p") + 1], "2222")
         self.assertEqual(cmd[cmd.index("-i") + 1], os.path.expanduser("~/.ssh/id"))
         self.assertNotIn("-p", client.build_ssh_command(devs[0]))
+
+
+class TmuxTests(unittest.TestCase):
+    def test_tmux_command(self):
+        dev = protocol.validate_devices(DEVICES)[0]
+        cmd = client.build_ssh_command(dev, tmux=True)
+        self.assertIn("-t", cmd[:cmd.index("--")])
+        self.assertEqual(cmd[cmd.index("--") + 1], "{}@{}".format(dev["user"], dev["host"]) if dev.get("user") else dev["host"])
+        self.assertIn("tmux new-session -A", cmd[-1])
+        self.assertNotIn("-t", client.build_ssh_command(dev))
+
+
+class NtfyTests(unittest.TestCase):
+    def test_parse_topic(self):
+        self.assertEqual(notify.parse_topic("abc"), ("https://ntfy.sh", "abc"))
+        self.assertEqual(notify.parse_topic("https://n.example/abc"), ("https://n.example", "abc"))
+        with self.assertRaises(ValueError):
+            notify.parse_topic("a/b")
+        with self.assertRaises(ValueError):
+            notify.parse_topic("")
+
+    def test_announce_and_lookup(self):
+        import http.server
+        got, msgs = [], []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                got.append((self.path, self.headers["Tags"], body))
+                msgs.append({"event": "message", "time": len(msgs) + 1,
+                             "tags": self.headers["Tags"].split(","), "message": body})
+                self.send_response(200); self.end_headers()
+
+            def do_GET(self):
+                data = "\n".join(json.dumps(m) for m in msgs).encode()
+                self.send_response(200); self.end_headers(); self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:{}".format(srv.server_port)
+        try:
+            n = notify.Notifier(base, "t0pic")
+            n.announce("tcp://old.example:1")
+            n.announce("tcp://new.example:2", "LAN: tcp://10.0.0.5:9000")
+            deadline = time.time() + 5
+            while len(got) < 2 and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(notify.latest_address(base, "t0pic"), "tcp://new.example:2")
+            n.wrong_code("1.2.3.4:5", 1)
+            n.wrong_code("1.2.3.4:6", 2)  # rate limited
+            time.sleep(0.5)
+            self.assertEqual(sum("wrong code" in b for _, _, b in got), 1)
+            self.assertFalse(any("TESTCODE" in b for _, _, b in got))
+        finally:
+            srv.shutdown()
+
+    def test_unreachable_server_is_silent(self):
+        self.assertFalse(notify.publish("http://127.0.0.1:1", "t", "x", "y"))
+        self.assertIsNone(notify.latest_address("http://127.0.0.1:1", "t"))
 
 
 class TargetTests(unittest.TestCase):

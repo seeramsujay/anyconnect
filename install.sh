@@ -17,6 +17,8 @@ Options:
                      without systemd, whenever the desktop session starts
   --tunnel           the host also opens a pinggy TCP tunnel (reach it outside your LAN)
   --token TOKEN      pinggy token for a stable tunnel URL (implies --tunnel; stored mode 600)
+  --ntfy TOPIC       ntfy topic to announce on (default: a random one, created once and kept)
+  --no-ntfy          do not use ntfy
   --port N           host port (default 9000)
   --host-only        install only anyconnect-host
   --client-only      install only anyconnect-client
@@ -38,6 +40,8 @@ WANT_CLIENT=1
 AUTOSTART=0
 TUNNEL=0
 TOKEN=""
+NTFY=""
+NO_NTFY=0
 PORT=9000
 UNINSTALL=0
 
@@ -50,6 +54,8 @@ while [ $# -gt 0 ]; do
     --autostart) AUTOSTART=1 ;;
     --tunnel) TUNNEL=1 ;;
     --token) [ $# -ge 2 ] || die "--token needs a value"; TOKEN=$2; TUNNEL=1; shift ;;
+    --ntfy) [ $# -ge 2 ] || die "--ntfy needs a value"; NTFY=$2; shift ;;
+    --no-ntfy) NO_NTFY=1 ;;
     --port) [ $# -ge 2 ] || die "--port needs a value"; PORT=$2; shift ;;
     --host-only) WANT_CLIENT=0 ;;
     --client-only) WANT_HOST=0 ;;
@@ -212,6 +218,19 @@ if [ -n "$TOKEN" ]; then
 fi
 
 ARGS="--bind --port $PORT --devices $DEVICES --code-file $CODE_FILE"
+# One fixed ntfy topic, created once: every (re)start announces the current
+# address on it, and the code is never sent. Anyone who knows the topic can
+# read the address and the connect/wrong-code notices, so it is random.
+NTFY_FILE="$CONF_DIR/ntfy-topic"
+if [ "$NO_NTFY" = 0 ]; then
+  if [ -n "$NTFY" ]; then
+    ( umask 077; printf '%s\n' "$NTFY" > "$NTFY_FILE" )
+  elif [ ! -s "$NTFY_FILE" ]; then
+    ( umask 077; printf 'anyconnect-%s\n' "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-24)" > "$NTFY_FILE" )
+  fi
+  NTFY=$(head -n1 "$NTFY_FILE")
+  ARGS="$ARGS --ntfy $NTFY"
+fi
 if [ "$TUNNEL" = 1 ]; then ARGS="$ARGS --tunnel pinggy"; fi
 remove_autostart
 
@@ -285,6 +304,15 @@ if [ "$TUNNEL" = 1 ]; then
     echo "              free pinggy URLs change on every restart and expire after 60 min; use --token for a stable one"
   fi
 fi
+if [ "$NO_NTFY" = 0 ]; then
+  echo "    ntfy:     topic $NTFY"
+  echo "              phone: install the ntfy app, subscribe to that topic: new addresses and connections arrive instantly"
+  echo "              client: anyconnect-client --ntfy $NTFY   (finds the host's latest address by itself)"
+fi
+if ! command -v tmux >/dev/null 2>&1; then
+  echo "    tmux:     not installed here; install it (sudo apt install tmux) so sessions survive disconnects"
+fi
+echo "    tip:      anyconnect-client --tmux ...  keeps your shell alive across dropped connections"
 echo "    devices:  $DEVICES   (after editing: $RESTART)"
 echo "    logs:     $LOGS"
 if command -v ufw >/dev/null 2>&1; then

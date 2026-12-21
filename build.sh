@@ -39,7 +39,7 @@ rm -rf build/cython "$STAGE"
 "$PY" setup.py -q build_ext --build-lib "$STAGE" --build-temp build/temp
 cp anyconnect/__init__.py anyconnect/__main__.py "$STAGE/anyconnect/"
 # The stage must hold only compiled modules, so no .py source gets bundled.
-for m in protocol host client cli; do
+for m in protocol host client cli notify; do
   ls "$STAGE"/anyconnect/$m.*.so >/dev/null
   test ! -e "$STAGE/anyconnect/$m.py"
 done
@@ -48,7 +48,8 @@ bundle() {  # bundle NAME LAUNCHER [extra pyinstaller args...]
   local name=$1 launcher=$2; shift 2
   echo ">> bundling $name"
   "$PY" -m PyInstaller --noconfirm --clean --onefile --name "$name" \
-    --paths "$STAGE" --hidden-import anyconnect.protocol \
+    --paths "$STAGE" --hidden-import anyconnect.protocol --hidden-import anyconnect.notify \
+    --hidden-import queue --hidden-import urllib.request --hidden-import http.client --hidden-import ssl \
     --exclude-module anyconnect.cli "$@" \
     --distpath dist --workpath "build/pyinstaller-$name" --specpath build \
     --log-level WARN "$launcher"
