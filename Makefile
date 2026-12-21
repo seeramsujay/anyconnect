@@ -1,9 +1,9 @@
-.PHONY: test binary wheel clean
+.PHONY: test binaries wheel clean
 
 test:
 	python3 -m unittest discover -s tests -v
 
-binary:
+binaries:
 	./build.sh
 
 wheel:

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Build dist/anyconnect: a single-file executable whose code is compiled
-# with Cython (C extension modules), bundled with PyInstaller together with
-# a Python runtime. The target machine needs no Python install.
+# Build dist/anyconnect-host and dist/anyconnect-client: single-file
+# executables whose code is compiled with Cython (C extension modules) and
+# bundled with PyInstaller together with a Python runtime. The target
+# machine needs no Python install. Only the host includes pinggy.
 #
-#   ./build.sh                 # build (includes pinggy tunnel support)
+#   ./build.sh                 # build (host includes pinggy tunnel support)
 #   NO_PINGGY=1 ./build.sh     # build without pinggy
 #   PYTHON=python3.13 ./build.sh
 set -euo pipefail
@@ -43,15 +44,23 @@ for m in protocol host client cli; do
   test ! -e "$STAGE/anyconnect/$m.py"
 done
 
-echo ">> bundling"
-"$PY" -m PyInstaller --noconfirm --clean --onefile --name anyconnect \
-  --paths "$STAGE" \
-  --hidden-import anyconnect.protocol --hidden-import anyconnect.host \
-  --hidden-import anyconnect.client --hidden-import anyconnect.cli \
-  "${HIDDEN[@]}" \
-  --distpath dist --workpath build/pyinstaller --specpath build \
-  --log-level WARN packaging/launcher.py
+bundle() {  # bundle NAME LAUNCHER [extra pyinstaller args...]
+  local name=$1 launcher=$2; shift 2
+  echo ">> bundling $name"
+  "$PY" -m PyInstaller --noconfirm --clean --onefile --name "$name" \
+    --paths "$STAGE" --hidden-import anyconnect.protocol \
+    --exclude-module anyconnect.cli "$@" \
+    --distpath dist --workpath "build/pyinstaller-$name" --specpath build \
+    --log-level WARN "$launcher"
+}
+
+rm -f dist/anyconnect dist/anyconnect-host dist/anyconnect-client
+bundle anyconnect-host packaging/launch_host.py \
+  --hidden-import anyconnect.host --exclude-module anyconnect.client "${HIDDEN[@]}"
+bundle anyconnect-client packaging/launch_client.py \
+  --hidden-import anyconnect.client --exclude-module anyconnect.host --exclude-module pinggy
 
 echo ">> smoke test"
-./dist/anyconnect --version
-ls -lh dist/anyconnect
+./dist/anyconnect-host --version
+./dist/anyconnect-client --version
+ls -lh dist/anyconnect-host dist/anyconnect-client

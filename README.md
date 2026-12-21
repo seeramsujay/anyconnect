@@ -7,21 +7,26 @@ Share SSH access to your devices behind a one-time 8-character code.
 - **client:** asks for the code, shows the devices, and runs `ssh` into the
   one you pick.
 
-It uses only the Python standard library. It also ships as a single
-Cython-compiled binary that needs no Python on the target machine.
+It uses only the Python standard library. It also ships as two
+Cython-compiled binaries, `anyconnect-host` and `anyconnect-client`, that
+need no Python on the target machine.
 
 ## Quick start
 
+Download both binaries from the
+[latest release](https://github.com/seeramsujay/anyconnect/releases/latest)
+(Linux x86-64), then:
+
 ```bash
-# on the host
-anyconnect host --bind --devices devices.json      # prints e.g. 7K3QX9MD
+chmod +x anyconnect-host anyconnect-client
+# on the machine that can reach your devices
+./anyconnect-host --bind --devices devices.json    # prints e.g. 7K3QX9MD
 # on any other machine
-anyconnect client HOST                             # Enter code: 7k3q x9md
+./anyconnect-client HOST                           # Enter code: 7k3q x9md
 ```
 
-Running from source works the same way:
-`python3 host.py --bind ...` / `python3 client.py HOST [PORT]`, or
-`python3 -m anyconnect host|client ...`.
+From source, the same commands are `python3 host.py --bind ...` and
+`python3 client.py HOST [PORT]`, or `python3 -m anyconnect host|client ...`.
 
 ## Devices
 
@@ -85,26 +90,26 @@ are no dependencies to install. It has not been externally audited.
 The protocol is raw TCP, so the tunnel has to forward TCP. Pinggy does this;
 cloudflared quick tunnels only forward HTTP(S). Run the host with
 `--tunnel pinggy` (needs `pip install pinggy`, already included in the
-binary). The host then prints a `PUBLIC tcp://...` line, which you pass to
+host binary). The host then prints a `PUBLIC tcp://...` line, which you pass to
 the client as `HOST`. Free pinggy tunnels expire after 60 minutes; use
 `--pinggy-token` / `$PINGGY_TOKEN` for persistent ones.
 
-## Build the binary
+## Build the binaries
 
 ```bash
-./build.sh            # -> dist/anyconnect  (NO_PINGGY=1 to leave out the tunnel SDK)
+./build.sh   # -> dist/anyconnect-host, dist/anyconnect-client  (NO_PINGGY=1 to leave out the tunnel SDK)
 ```
 
-`build.sh` creates `.build-venv`, compiles `protocol`, `host`, `client` and
-`cli` to C extension modules with Cython, and packs them with a Python
-runtime into one executable with PyInstaller. No `.py` source for those
-modules ends up in the binary. Build on the oldest Linux (glibc) you want to
-run on, because the binary is tied to the build machine's OS and
-architecture. The binary can also be symlinked as `anyconnect-host` /
-`anyconnect-client`.
+`build.sh` creates `.build-venv`, compiles the modules to C extensions
+with Cython, and packs them with a Python runtime into two executables
+with PyInstaller. Only the host includes pinggy, and no `.py` source for
+the compiled modules ends up in either binary. The binaries are tied to
+the build machine's OS, architecture and glibc version, so build on the
+oldest Linux you want to run on.
 
-To build a compiled wheel instead, run `pip wheel .` (or `ANYCONNECT_PURE=1
-pip wheel .` for a pure-Python one).
+To build a compiled wheel (which installs `anyconnect`, `anyconnect-host`
+and `anyconnect-client` commands), run `pip wheel .`, or
+`ANYCONNECT_PURE=1 pip wheel .` for a pure-Python one.
 
 ## Tests
 
