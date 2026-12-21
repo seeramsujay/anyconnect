@@ -115,6 +115,25 @@ anyconnect only decides who gets to see the device list.
 The handshake uses only stdlib primitives (scrypt, HMAC-SHA256), so there
 are no dependencies to install. It has not been externally audited.
 
+## Works from anywhere (ssh relay)
+
+The client does not ssh to the device's own address, which is usually a LAN
+address you can't reach from outside. It runs `ssh` with a `ProxyCommand`
+that connects to the **host**, proves the code, and asks the host to open the
+connection to the device you picked. The host dials the device from its own
+network, so the one tunnel to the host is all you need. This also reaches
+other devices on the host's network.
+
+- sshd is never exposed to the internet: nobody without the code can open a
+  relay. ssh's own login (keys or password) still applies on top.
+- The relay only goes to devices in the host's device list, never to an
+  address the client picks.
+- The code goes to the ProxyCommand through the environment, not the command
+  line, so it does not show up in `ps`.
+- `--direct` skips the relay (ssh straight to the device address), and devices
+  with a `via` jump host are always direct.
+- Both sides need 2.2.0 or newer.
+
 ## ntfy notifications and tmux
 
 `--ntfy TOPIC` makes the host publish to an [ntfy](https://ntfy.sh) topic:

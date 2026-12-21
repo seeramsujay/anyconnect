@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import __version__, notify
 from .protocol import (
     NONCE_LEN, PROTO, SALT_LEN, Channel, ProtocolError, Session, b64d, b64e,
-    derive_key, gen_code, is_valid_code, normalize_code, tune_socket,
+    derive_key, gen_code, is_valid_code, normalize_code, pump, tune_socket,
     validate_devices,
 )
 
@@ -71,6 +71,7 @@ class HostState:
 
     def __init__(self, code: str, devices: List[Dict[str, Any]],
                  max_clients: int, max_failures: int):
+        self.by_name = {d["name"]: d for d in devices}
         self.salt = secrets.token_bytes(SALT_LEN)
         self.master = derive_key(code, self.salt)
         self.payload = json.dumps({"devices": devices}).encode("utf-8")
@@ -143,8 +144,46 @@ class Handler(socketserver.BaseRequestHandler):
             log.info("%s authenticated; device list sent", peer)
             if st.notifier:
                 st.notifier.connected(peer)
+
+            # A client that only wanted the device list closes here. A client
+            # that wants ssh asks the host to relay to one of its devices.
+            try:
+                req = ch.recv()
+            except (ConnectionError, ProtocolError, socket.timeout):
+                return
+            if req.get("type") == "open":
+                self._relay(st, sess, ch, sock, req, peer)
         finally:
             ch.close()
+
+
+    def _relay(self, st: HostState, sess: Session, ch: Channel,
+               sock: socket.socket, req: Dict[str, Any], peer: str) -> None:
+        name = str(req.get("device", ""))
+        try:
+            mac = b64d(req.get("mac"), 32)
+        except ProtocolError:
+            mac = b""
+        dev = st.by_name.get(name)
+        if not hmac.compare_digest(mac, sess.open_mac(name)) or dev is None:
+            ch.send({"type": "error", "error": "unknown device"})
+            return
+        port = int(dev.get("port", 22))
+        try:
+            up = socket.create_connection((dev["host"], port), timeout=10)
+        except OSError as e:
+            log.warning("%s relay to %s (%s:%d) failed: %s", peer, name, dev["host"], port, e.strerror or e)
+            ch.send({"type": "error", "error": "cannot reach {} from the host".format(name)})
+            return
+        try:
+            tune_socket(up)
+            ch.send({"type": "ready"})
+            sock.settimeout(None)
+            up.settimeout(None)
+            log.warning("%s relaying ssh to %s", peer, name)
+            pump(sock, ch._rf, up)
+        finally:
+            up.close()
 
 
 class HostServer(socketserver.ThreadingTCPServer):

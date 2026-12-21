@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
@@ -101,48 +102,101 @@ def connect(host: str, port: int, tries: int = 5, timeout: float = 10.0) -> sock
 # Handshake
 # --------------------------------------------------------------------------
 
+def _client_handshake(ch: Channel, host: str, port: int, code: str) -> Tuple[Session, bytes]:
+    """Prove we know the code, check the host knows it too. Returns the
+    session and the decrypted device-list payload."""
+    try:
+        hello = ch.recv()
+    except ProtocolError:
+        raise Fatal("{}:{} is not an anyconnect host".format(host, port)) from None
+    if hello.get("proto") != PROTO:
+        if "code" in hello and "devices" in hello:
+            raise Fatal("the host runs an old, insecure anyconnect version; upgrade it")
+        raise Fatal("unsupported protocol {!r} (expected {})".format(hello.get("proto"), PROTO))
+    if hello.get("type") == "denied":
+        raise Fatal("host refused: {}".format(hello.get("error", "unknown reason")))
+
+    salt = b64d(hello.get("salt"), SALT_LEN)
+    nonce_s = b64d(hello.get("nonce"), NONCE_LEN)
+    nonce_c = secrets.token_bytes(NONCE_LEN)
+    sess = Session(derive_key(code, salt), nonce_s, nonce_c)
+    ch.send({"type": "auth", "nonce": b64e(nonce_c), "proof": b64e(sess.client_proof())})
+
+    reply = ch.recv()
+    kind = reply.get("type")
+    if kind == "denied":
+        err = str(reply.get("error", "denied"))
+        if err == "invalid code":
+            raise AuthError(err)
+        raise Fatal("host refused: {}".format(err))
+    if kind != "welcome":
+        raise ProtocolError("unexpected reply {!r}".format(kind))
+
+    if not hmac.compare_digest(b64d(reply.get("proof"), 32), sess.server_proof()):
+        raise Fatal("host failed to prove it knows the code; possible impersonation. Aborting.")
+    return sess, sess.open(b64d(reply.get("box")), b64d(reply.get("tag"), 32))
+
+
 def fetch_devices(host: str, port: int, code: str, tries: int = 5) -> List[Dict[str, Any]]:
     """Run one authenticated handshake. Raises AuthError on a wrong code."""
     sock = connect(host, port, tries=tries)
     ch = Channel(sock)
     try:
+        _, plain = _client_handshake(ch, host, port, code)
         try:
-            hello = ch.recv()
-        except ProtocolError:
-            raise Fatal("{}:{} is not an anyconnect host".format(host, port)) from None
-        if hello.get("proto") != PROTO:
-            if "code" in hello and "devices" in hello:
-                raise Fatal("the host runs an old, insecure anyconnect version; upgrade it")
-            raise Fatal("unsupported protocol {!r} (expected {})".format(hello.get("proto"), PROTO))
-        if hello.get("type") == "denied":
-            raise Fatal("host refused: {}".format(hello.get("error", "unknown reason")))
-
-        salt = b64d(hello.get("salt"), SALT_LEN)
-        nonce_s = b64d(hello.get("nonce"), NONCE_LEN)
-        nonce_c = secrets.token_bytes(NONCE_LEN)
-        sess = Session(derive_key(code, salt), nonce_s, nonce_c)
-        ch.send({"type": "auth", "nonce": b64e(nonce_c), "proof": b64e(sess.client_proof())})
-
-        reply = ch.recv()
-        kind = reply.get("type")
-        if kind == "denied":
-            err = str(reply.get("error", "denied"))
-            if err == "invalid code":
-                raise AuthError(err)
-            raise Fatal("host refused: {}".format(err))
-        if kind != "welcome":
-            raise ProtocolError("unexpected reply {!r}".format(kind))
-
-        if not hmac.compare_digest(b64d(reply.get("proof"), 32), sess.server_proof()):
-            raise Fatal("host failed to prove it knows the code; possible impersonation. Aborting.")
-        plain = sess.open(b64d(reply.get("box")), b64d(reply.get("tag"), 32))
-        try:
-            data = json.loads(plain.decode("utf-8"))
-            return validate_devices(data, strict=False)
+            return validate_devices(json.loads(plain.decode("utf-8")), strict=False)
         except (ValueError, UnicodeDecodeError) as e:
             raise Fatal("host sent an invalid device list: {}".format(e)) from None
     except (ConnectionError, socket.timeout) as e:
         raise Fatal("connection lost: {}".format(e)) from None
+    except ProtocolError as e:
+        raise Fatal("protocol error: {}".format(e)) from None
+    finally:
+        ch.close()
+
+
+def run_relay(host: str, port: int, code: str, device: str, tries: int = 5) -> int:
+    """ssh ProxyCommand: authenticate with the host, ask it to open a
+    connection to DEVICE, then carry stdin/stdout over it. The host reaches
+    the device from its own network, so the client needs no route to it."""
+    sock = connect(host, port, tries=tries)
+    ch = Channel(sock)
+    try:
+        sess, _ = _client_handshake(ch, host, port, code)
+        ch.send({"type": "open", "device": device, "mac": b64e(sess.open_mac(device))})
+        reply = ch.recv()
+        if reply.get("type") != "ready":
+            raise Fatal("host: {}".format(reply.get("error", "refused")))
+        sock.settimeout(None)
+        tune_socket(sock)
+        rf = ch._rf
+
+        def stdin_to_sock() -> None:
+            try:
+                while True:
+                    data = os.read(0, 65536)
+                    if not data:
+                        break
+                    sock.sendall(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        threading.Thread(target=stdin_to_sock, daemon=True).start()
+        while True:
+            data = rf.read1(65536)
+            if not data:
+                break
+            os.write(1, data)
+        return 0
+    except AuthError:
+        raise Fatal("wrong code") from None
+    except (ConnectionError, socket.timeout) as e:
+        raise Fatal("connection lost (does the host support relaying? upgrade it): {}".format(e)) from None
     except ProtocolError as e:
         raise Fatal("protocol error: {}".format(e)) from None
     finally:
@@ -204,8 +258,15 @@ TMUX_REMOTE = ('command -v tmux >/dev/null 2>&1 && exec tmux new-session -A -s a
                '|| exec "${SHELL:-sh}" -l')
 
 
+def self_command() -> List[str]:
+    """Command line that runs this client again (for ssh's ProxyCommand)."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [sys.executable, "-m", "anyconnect", "client"]
+
+
 def build_ssh_command(dev: Dict[str, Any], extra: Optional[List[str]] = None,
-                      tmux: bool = False) -> List[str]:
+                      tmux: bool = False, proxy: Optional[str] = None) -> List[str]:
     cmd = ["ssh",
            "-o", "ConnectTimeout=15",
            "-o", "ServerAliveInterval=30",
@@ -216,6 +277,8 @@ def build_ssh_command(dev: Dict[str, Any], extra: Optional[List[str]] = None,
         cmd += ["-p", str(dev["port"])]
     if dev.get("via"):
         cmd += ["-J", dev["via"]]
+    if proxy:
+        cmd += ["-o", "ProxyCommand=" + proxy]
     if extra:
         cmd += extra
     dest = dev["host"]
@@ -260,6 +323,10 @@ def build_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
     ap.add_argument("--ntfy", metavar="TOPIC", default=os.environ.get("ANYCONNECT_NTFY", ""),
                     help="look up the host's latest address on this ntfy topic when HOST is omitted")
     ap.add_argument("--ntfy-server", default=os.environ.get("ANYCONNECT_NTFY_SERVER", notify.DEFAULT_SERVER))
+    ap.add_argument("--direct", action="store_true",
+                    help="ssh straight to the device instead of through the host "
+                         "(only works if you can reach the device's own address)")
+    ap.add_argument("--relay", metavar="DEVICE", help=argparse.SUPPRESS)
     ap.add_argument("--ssh-arg", action="append", default=[], metavar="ARG",
                     help="extra argument for ssh (repeatable), e.g. --ssh-arg=-A")
     ap.add_argument("--retries", type=int, default=5, help="connection attempts (default 5)")
@@ -295,6 +362,12 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> int:
             print("Host address from ntfy: {}".format(target), flush=True)
         host, port = parse_target(target or "127.0.0.1", args.port)
 
+        if args.relay:  # run by ssh as its ProxyCommand; the code comes from the environment
+            env_code = os.environ.get("ANYCONNECT_CODE")
+            if not env_code:
+                raise Fatal("--relay needs $ANYCONNECT_CODE")
+            return run_relay(host, port, normalize_code(env_code), args.relay, max(1, args.retries))
+
         env_code = os.environ.get("ANYCONNECT_CODE")
         attempts = 0
         while True:
@@ -317,7 +390,14 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> int:
                     raise Fatal("too many wrong codes")
 
         dev = _pick(devices, args.device) if args.device else select_device(devices)
-        cmd = build_ssh_command(dev, args.ssh_arg, tmux=args.tmux)
+        proxy = None
+        if not args.direct and not dev.get("via"):
+            # Route ssh through the host: it opens the connection to the device
+            # from its own network. The code goes by environment, not argv.
+            os.environ["ANYCONNECT_CODE"] = code
+            proxy = " ".join(shlex.quote(c) for c in self_command() + [
+                host, str(port), "--relay=" + dev["name"]])
+        cmd = build_ssh_command(dev, args.ssh_arg, tmux=args.tmux, proxy=proxy)
         if args.dry_run:
             print(" ".join(shlex.quote(c) for c in cmd))
             return 0

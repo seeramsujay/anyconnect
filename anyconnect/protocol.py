@@ -31,6 +31,7 @@ import json
 import re
 import secrets
 import socket
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 PROTO = "anyconnect/2"
@@ -118,6 +119,10 @@ class Session:
             ctr += 1
         return bytes(out[:n])
 
+    def open_mac(self, device: str) -> bytes:
+        """Proof, bound to this session, that the client asks for this device."""
+        return _hm(self._mac, b"open", device.encode("utf-8"))
+
     def seal(self, plaintext: bytes) -> Tuple[bytes, bytes]:
         ks = self._keystream(len(plaintext))
         ct = bytes(a ^ b for a, b in zip(plaintext, ks))
@@ -181,6 +186,43 @@ class Channel:
                 c.close()
             except OSError:
                 pass
+
+
+def _shut(sock: socket.socket, how: int = socket.SHUT_WR) -> None:
+    try:
+        sock.shutdown(how)
+    except OSError:
+        pass
+
+
+def pump(a: socket.socket, a_reader: Any, b: socket.socket) -> None:
+    """Copy bytes both ways between sockets a and b until one side closes.
+    a_reader is a buffered reader on a, so bytes it already read are not lost."""
+    def forward() -> None:
+        try:
+            while True:
+                data = a_reader.read1(65536)
+                if not data:
+                    break
+                b.sendall(data)
+        except OSError:
+            pass
+        finally:
+            _shut(b)
+
+    t = threading.Thread(target=forward, daemon=True)
+    t.start()
+    try:
+        while True:
+            data = b.recv(65536)
+            if not data:
+                break
+            a.sendall(data)
+    except OSError:
+        pass
+    finally:
+        _shut(a)
+    t.join(30)
 
 
 def tune_socket(sock: socket.socket) -> None:

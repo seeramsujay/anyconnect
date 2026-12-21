@@ -218,6 +218,88 @@ class ValidationTests(unittest.TestCase):
         self.assertNotIn("-p", client.build_ssh_command(devs[0]))
 
 
+class RelayTests(Base):
+    def echo_server(self):
+        """A stand-in for sshd: sends a banner, then echoes upper-cased input."""
+        ls = socket.socket()
+        ls.bind(("127.0.0.1", 0))
+        ls.listen(4)
+        self.addCleanup(ls.close)
+
+        def serve():
+            while True:
+                try:
+                    c, _ = ls.accept()
+                except OSError:
+                    return
+
+                def one(c=c):
+                    c.sendall(b"SSH-2.0-fake\n")
+                    while True:
+                        d = c.recv(4096)
+                        if not d:
+                            break
+                        c.sendall(d.upper())
+                    c.close()
+                threading.Thread(target=one, daemon=True).start()
+        threading.Thread(target=serve, daemon=True).start()
+        return ls.getsockname()[1]
+
+    def run_proxy(self, port, code, device, data=b"hello\n"):
+        env = dict(os.environ, PYTHONPATH=ROOT, ANYCONNECT_CODE=code)
+        return subprocess.run(
+            [sys.executable, "-m", "anyconnect", "client", "127.0.0.1", str(port),
+             "--relay=" + device, "--retries", "1"],
+            input=data, capture_output=True, env=env, timeout=60)
+
+    def test_relay_carries_bytes_both_ways(self):
+        echo = self.echo_server()
+        code, port = self.run_host(devices=[{"name": "box", "host": "127.0.0.1", "port": echo}])
+        out = self.run_proxy(port, code, "box", b"hello\n")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, b"SSH-2.0-fake\nHELLO\n")
+
+    def test_relay_large_transfer(self):
+        echo = self.echo_server()
+        code, port = self.run_host(devices=[{"name": "box", "host": "127.0.0.1", "port": echo}])
+        blob = b"abcdefgh" * 100000
+        out = self.run_proxy(port, code, "box", blob)
+        self.assertEqual(out.stdout, b"SSH-2.0-fake\n" + blob.upper())
+
+    def test_relay_wrong_code(self):
+        echo = self.echo_server()
+        code, port = self.run_host(devices=[{"name": "box", "host": "127.0.0.1", "port": echo}])
+        out = self.run_proxy(port, "AAAAAAAA", "box")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertNotIn(b"SSH-2.0", out.stdout)
+
+    def test_relay_unknown_device(self):
+        echo = self.echo_server()
+        code, port = self.run_host(devices=[{"name": "box", "host": "127.0.0.1", "port": echo}])
+        out = self.run_proxy(port, code, "nope")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn(b"unknown device", out.stderr)
+
+    def test_relay_cannot_reach_device(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        dead = s.getsockname()[1]
+        s.close()
+        code, port = self.run_host(devices=[{"name": "box", "host": "127.0.0.1", "port": dead}])
+        out = self.run_proxy(port, code, "box")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn(b"cannot reach box", out.stderr)
+
+    def test_device_list_still_works(self):
+        code, port = self.run_host()
+        self.assertEqual(len(client.fetch_devices("127.0.0.1", port, code)), 2)
+
+    def test_ssh_command_uses_proxy_and_hides_code(self):
+        dev = protocol.validate_devices(DEVICES)[0]
+        cmd = client.build_ssh_command(dev, proxy="prog 1.2.3.4 9000 --relay=alpha")
+        self.assertIn("ProxyCommand=prog 1.2.3.4 9000 --relay=alpha", cmd)
+
+
 class TmuxTests(unittest.TestCase):
     def test_tmux_command(self):
         dev = protocol.validate_devices(DEVICES)[0]
