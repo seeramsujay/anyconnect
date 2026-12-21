@@ -1,33 +1,117 @@
 # anyconnect
 
-Two files: `host.py` and `client.py`.
+Share SSH access to your devices behind a one-time 8-character code.
 
-- **`host.py --bind`** — prints an 8-character ASCII code (one line on stdout),
-  binds a TCP server on all interfaces (`0.0.0.0:PORT`, default 9000) and
-  serves `{"code": ..., "devices": [...]}` to any client that connects.
-- **`client.py HOST [PORT]`** — connects to the host, prompts for the code
-  (only the correct code opens the TUI), the TUI lists all device names,
-  and typing the right number makes it `ssh` into that device.
+- **host:** prints a code, then serves your device list *only* to clients
+  that prove they know the code.
+- **client:** asks for the code, shows the devices, and runs `ssh` into the
+  one you pick.
 
-Devices are configured in the host (edit `DEFAULT_DEVICES` in `host.py` or
-pass `--devices FILE` with a JSON list). Each device supports `name`, `host`,
-`port` (default 22), `user`, `key` (ssh `-i` path) and `via` (ssh `-J` jump host).
+It uses only the Python standard library. It also ships as a single
+Cython-compiled binary that needs no Python on the target machine.
 
-To make the host reachable across firewalls, install the pinggy SDK
-(`pip install pinggy`) and start the host with `--tunnel pinggy`; the host
-then prints a `PUBLIC <url>` line with the tunnel URL, which the client can
-use as its `HOST` argument.
-
-## Run
+## Quick start
 
 ```bash
-# host (on the "host" device)
-python3 host.py --bind --port 9000 --devices devices.json
-
-# client (on any device)
-python3 client.py HOST [PORT]
+# on the host
+anyconnect host --bind --devices devices.json      # prints e.g. 7K3QX9MD
+# on any other machine
+anyconnect client HOST                             # Enter code: 7k3q x9md
 ```
 
-`HOST` can be an IP/hostname or a public tunnel URL. The client asks
-`Enter code:` — type the 8-character code from the host. On success the
-TUI lists the devices; type a number to ssh into it.
+Running from source works the same way:
+`python3 host.py --bind ...` / `python3 client.py HOST [PORT]`, or
+`python3 -m anyconnect host|client ...`.
+
+## Devices
+
+See `devices.example.json`. Each device has these fields:
+
+| field  | required | meaning                                   |
+|--------|----------|-------------------------------------------|
+| `name` | yes      | label shown in the menu (unique)          |
+| `host` | yes      | hostname or IP                            |
+| `port` | no       | SSH port (default 22)                     |
+| `user` | no       | SSH user                                  |
+| `key`  | no       | identity file on the **client** (`ssh -i`, `~` expanded) |
+| `via`  | no       | jump host(s) (`ssh -J`), e.g. `admin@gw:22` |
+
+The host checks the file at startup and points to the bad entry, so typos
+fail loudly instead of breaking a connection later. Without `--devices`, the
+host uses `DEFAULT_DEVICES` in `anyconnect/host.py`.
+
+## Options
+
+**Host:** `--host ADDR` (default `0.0.0.0`; `::` for IPv4+IPv6), `--port`
+(default 9000, or `$ANYCONNECT_PORT`), `--tunnel pinggy`,
+`--pinggy-token`, `--max-clients` (default 32), `--max-failures` (default
+100; after that many wrong codes the host refuses everyone until it is
+restarted with a new code), `-v` to log every connection.
+
+**Client:** `HOST` accepts `ip`, `name`, `host:port`, `[v6]:port` or a
+`tcp://` URL. `-d NAME|N` skips the menu, `-n` prints the ssh command
+without running it, and `--ssh-arg=-A` passes extra ssh arguments. Set
+`$ANYCONNECT_CODE` to skip the prompt (useful in scripts). Input is
+case-insensitive and ignores spaces and dashes. `O`, `I` and `L` are read as
+`0`, `1` and `1`.
+
+## Security
+
+The code **never crosses the network**. Both sides derive a key with
+`scrypt(code, random salt)` and use it as follows:
+
+- The client proves it knows the code (HMAC challenge-response with fresh
+  nonces on both sides). Without the code, a client gets nothing: no device
+  names and no addresses.
+- The host proves it knows the code too, so a fake host cannot feed the
+  client a device list of its choosing.
+- The device list is encrypted and authenticated (encrypt-then-MAC) with
+  per-connection keys.
+- Each device field is validated on both sides before it reaches `ssh`'s
+  argv, and the destination comes after `--`. This blocks
+  `-oProxyCommand=...` style injection.
+- Wrong codes cost a 1-second delay, concurrent handshakes are capped, and
+  the host locks itself after `--max-failures`.
+
+A new code is generated every time the host starts. SSH itself still does
+the real authentication (your keys or passwords and host-key checking).
+anyconnect only decides who gets to see the device list.
+
+The handshake uses only stdlib primitives (scrypt, HMAC-SHA256), so there
+are no dependencies to install. It has not been externally audited.
+
+## Reach across firewalls
+
+The protocol is raw TCP, so the tunnel has to forward TCP. Pinggy does this;
+cloudflared quick tunnels only forward HTTP(S). Run the host with
+`--tunnel pinggy` (needs `pip install pinggy`, already included in the
+binary). The host then prints a `PUBLIC tcp://...` line, which you pass to
+the client as `HOST`. Free pinggy tunnels expire after 60 minutes; use
+`--pinggy-token` / `$PINGGY_TOKEN` for persistent ones.
+
+## Build the binary
+
+```bash
+./build.sh            # -> dist/anyconnect  (NO_PINGGY=1 to leave out the tunnel SDK)
+```
+
+`build.sh` creates `.build-venv`, compiles `protocol`, `host`, `client` and
+`cli` to C extension modules with Cython, and packs them with a Python
+runtime into one executable with PyInstaller. No `.py` source for those
+modules ends up in the binary. Build on the oldest Linux (glibc) you want to
+run on, because the binary is tied to the build machine's OS and
+architecture. The binary can also be symlinked as `anyconnect-host` /
+`anyconnect-client`.
+
+To build a compiled wheel instead, run `pip wheel .` (or `ANYCONNECT_PURE=1
+pip wheel .` for a pure-Python one).
+
+## Tests
+
+```bash
+make test     # python3 -m unittest discover -s tests
+```
+
+The tests cover the handshake, wrong codes, lockout, impostor hosts,
+garbage input, 16 concurrent clients, ssh-argument injection, target
+parsing, and a full host/client run through real processes.

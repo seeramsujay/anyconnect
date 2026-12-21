@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=69", "Cython>=3.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anyconnect"
+dynamic = ["version"]
+description = "Share SSH access to your devices behind a one-time code"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+tunnel = ["pinggy>=0.1"]
+
+[project.scripts]
+anyconnect = "anyconnect.cli:main"
+anyconnect-host = "anyconnect.host:main"
+anyconnect-client = "anyconnect.client:main"
+
+[tool.setuptools]
+packages = ["anyconnect"]
+
+[tool.setuptools.dynamic]
+version = { attr = "anyconnect.__version__" }

@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+*.c
+!packaging/*.c
+build/
+dist/
+*.egg-info/
+.venv/
+.build-venv/
+*.spec
