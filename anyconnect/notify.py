@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import json
 import queue
+import shutil
 import socket
+import subprocess
 import threading
 import time
 from typing import List, Optional, Tuple
@@ -63,14 +65,37 @@ def publish(server: str, topic: str, title: str, message: str,
         return False
 
 
+last_error = ""
+
+
+def _http_get(url: str) -> Optional[str]:
+    """GET url. Falls back to the system curl when Python's own HTTPS fails
+    (typically a macOS Python without CA certificates). Sets last_error."""
+    global last_error
+    try:
+        with urlopen(Request(url, headers={"User-Agent": "anyconnect"}), timeout=HTTP_TIMEOUT) as r:
+            return r.read(1 << 20).decode("utf-8", "replace")
+    except Exception as e:
+        last_error = "{}: {}".format(type(e).__name__, e)
+    curl = shutil.which("curl")
+    if curl:
+        try:
+            out = subprocess.run([curl, "-fsS", "--max-time", str(int(HTTP_TIMEOUT)), url],
+                                 capture_output=True, timeout=HTTP_TIMEOUT + 5)
+            if out.returncode == 0:
+                return out.stdout[: 1 << 20].decode("utf-8", "replace")
+            last_error += "; curl: " + out.stderr.decode("utf-8", "replace").strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
 def latest_address(server: str, topic: str, since: str = "all") -> Optional[str]:
     """The most recent address the host announced on this topic, or None."""
-    try:
-        req = Request("{}/{}/json?poll=1&since={}".format(server, quote(topic), quote(since)),
-                      headers={"User-Agent": "anyconnect"})
-        with urlopen(req, timeout=HTTP_TIMEOUT) as r:
-            raw = r.read(1 << 20).decode("utf-8", "replace")
-    except Exception:
+    global last_error
+    last_error = ""
+    raw = _http_get("{}/{}/json?poll=1&since={}".format(server, quote(topic), quote(since)))
+    if raw is None:
         return None
     best: Optional[Tuple[int, str]] = None
     for line in raw.splitlines():

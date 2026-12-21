@@ -121,10 +121,18 @@ if command -v ldd >/dev/null 2>&1; then
   fi
 fi
 
+# fetch URL FILE: silent. fetch_progress URL FILE: shows a progress bar when
+# stderr is a terminal (it still is under "curl ... | sh").
 if command -v curl >/dev/null 2>&1; then
   fetch() { curl -fsSL --retry 3 -o "$2" "$1"; }
+  fetch_progress() {
+    if [ -t 2 ]; then curl -fL --retry 3 -# -o "$2" "$1"; else fetch "$1" "$2"; fi
+  }
 elif command -v wget >/dev/null 2>&1; then
   fetch() { wget -q -O "$2" "$1"; }
+  fetch_progress() {
+    if [ -t 2 ]; then wget -q --show-progress -O "$2" "$1"; else fetch "$1" "$2"; fi
+  }
 else
   die "need curl or wget"
 fi
@@ -153,7 +161,8 @@ fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" || die "cannot download $BASE/SHA256S
 
 install_bin() {  # install_bin host|client
   asset="anyconnect-$1-linux-$ARCH"
-  fetch "$BASE/$asset" "$TMP/$asset" || die "cannot download $asset"
+  say "Downloading $asset"
+  fetch_progress "$BASE/$asset" "$TMP/$asset" || die "cannot download $asset"
   want=$(grep " $asset\$" "$TMP/SHA256SUMS" | cut -d' ' -f1 || true)
   [ -n "$want" ] || die "$asset is missing from SHA256SUMS"
   got=$(sha "$TMP/$asset")

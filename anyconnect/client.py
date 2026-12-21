@@ -286,6 +286,9 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> int:
             except ValueError as e:
                 raise Fatal(str(e)) from None
             target = notify.latest_address(nserver, topic)
+            if not target and notify.last_error:
+                raise Fatal("cannot reach ntfy ({}). Check your network or pass the "
+                            "host address directly.".format(notify.last_error))
             if not target:
                 raise Fatal("no address found on the ntfy topic yet (is the host running "
                             "with --ntfy? ntfy.sh keeps messages 12 hours)")
